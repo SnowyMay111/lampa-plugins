@@ -64,7 +64,9 @@ var TXT = {
     viewed: 'Смотрели',
     bestMark: 'Лучшая',
     searching: 'Ищу раздачи',
-    searchingSub: 'Парсер собирает раздачи, потом я выберу лучшую',
+    searchingSub: 'Собираю раздачи, потом выберу лучшую',
+    tpbError: 'Pirate Bay не ответил',
+    parserSilent: 'Парсер не ответил, показываю раздачи с Pirate Bay',
     nothing: 'Ничего не нашлось',
     parserSub: 'Парсер не отвечает или не настроен. Кнопка ниже сама проверит доступные парсеры и подберёт рабочие, потом поиск повторится.',
     nothingSub: 'Парсер ничего не вернул или все раздачи не подошли. Попробуйте поменять пожелания или откройте обычный список.',
@@ -100,6 +102,7 @@ var TXT = {
 };
 
 var OPTIONS = {
+    source: [['all', 'Везде'], ['tpb', 'Pirate Bay'], ['local', 'Русские и украинские']],
     quality: [['2160', '4K'], ['1080', '1080p'], ['720', '720p'], ['any', 'Любое']],
     hdr: [['any', 'Не важно'], ['yes', 'Нужен'], ['no', 'Не нужен']],
     dv: [['any', 'Не важно'], ['yes', 'Нужен'], ['no', 'Не нужен']],
@@ -111,7 +114,7 @@ var OPTIONS = {
 };
 
 var ROW_LABEL = {
-    quality: 'Качество', hdr: 'HDR', dv: 'Dolby Vision', lang: 'Язык озвучки', voice: 'Тип озвучки',
+    source: 'Где искать', quality: 'Качество', hdr: 'HDR', dv: 'Dolby Vision', lang: 'Язык озвучки', voice: 'Тип озвучки',
     subs: 'Субтитры', seeds: 'Раздающих не меньше', season: 'Сезон', episode: 'Серия', instant: 'После поиска'
 };
 
@@ -659,7 +662,7 @@ function openWishes(movie) {
         box.append(row);
     }
 
-    ['quality', 'hdr', 'dv', 'lang', 'voice', 'subs', 'seeds'].forEach(addRow);
+    ['source', 'quality', 'hdr', 'dv', 'lang', 'voice', 'subs', 'seeds'].forEach(addRow);
 
     if (tv && seasons.length) {
         addRow('season');
@@ -714,7 +717,7 @@ function findAndWatch(movie, w, mode, query, repaired) {
     }
 
     // Раздачи уже найдены заранее: экран поиска не нужен. После подбора парсера (repaired) старому ответу не верим.
-    var ahead = repaired ? null : cachedResults(movie, w.season, query);
+    var ahead = repaired ? null : cachedAll(movie, w, query);
 
     if (ahead) return onResults(ahead, true);
 
@@ -738,10 +741,13 @@ function findAndWatch(movie, w, mode, query, repaired) {
         }
     });
 
-    function fail(text) {
+    // noRepair: молчит Pirate Bay, парсер тут ни при чём
+    function fail(text, noRepair) {
         if (my !== runId) return;
 
         closeModal();
+
+        if (noRepair) return showNothing(movie, w, text, mode, null);
 
         if (LW.health) LW.health.note('parser', text);
 
@@ -769,9 +775,62 @@ function findAndWatch(movie, w, mode, query, repaired) {
         showNothing(movie, w, text, mode, null, LW.setup ? again : null);
     }
 
-    getResults(movie, w.season, query, !!repaired, function (json) { onResults(json, false); }, function (err) {
+    getAll(movie, w, query, !!repaired, function (json) { onResults(json, false); }, function (err, tpbOnly) {
+        if (tpbOnly) return fail(TXT.tpbError, true);
+
         fail(TXT.parserError + (err ? ': ' + shortText(err, 120) : ''));
     });
+}
+
+// ---------------------------------------------------------------- источники: парсер Лампы и The Pirate Bay
+
+// свой поисковый запрос идёт только в парсер: Pirate Bay ищет по карточке, а не по тексту
+function sourceFor(w, query) {
+    if (query || !LW.tpb) return 'local';
+
+    return w.source || 'all';
+}
+
+function cachedAll(movie, w, query) {
+    var src = sourceFor(w, query);
+    var local = src === 'tpb' ? { Results: [] } : cachedResults(movie, w.season, query);
+    var tpb = src === 'local' ? [] : LW.tpb.cached(movie, w.season, w.episode);
+
+    if (!local || !tpb) return null;
+
+    return { Results: (local.Results || []).concat(tpb) };
+}
+
+// Оба источника спрашиваем одновременно. Ошибка только если не из чего выбирать.
+function getAll(movie, w, query, fresh, ok, fail) {
+    var src = sourceFor(w, query);
+
+    if (src === 'local') return getResults(movie, w.season, query, fresh, ok, fail);
+
+    if (src === 'tpb') {
+        return LW.tpb.find(movie, w.season, w.episode, function (items, failed) {
+            if (failed && !items.length) fail('', true);
+            else ok({ Results: items });
+        });
+    }
+
+    var ready = fresh ? null : cachedResults(movie, w.season, query);
+    var local = ready ? { value: ready } : null;
+    var tpb = null;
+
+    function end() {
+        if (!local || !tpb) return;
+        if (local.failed && !tpb.length) return fail(local.value);
+        if (local.failed) noty(TXT.parserSilent);
+
+        ok({ Results: ((!local.failed && local.value && local.value.Results) || []).concat(tpb) });
+    }
+
+    LW.tpb.find(movie, w.season, w.episode, function (items) { tpb = items; end(); });
+
+    if (ready) return;
+
+    getResults(movie, w.season, query, fresh, function (json) { local = { value: json }; end(); }, function (err) { local = { failed: true, value: err }; end(); });
 }
 
 // ---------------------------------------------------------------- поиск заранее
@@ -843,7 +902,11 @@ function prefetchLater(root, movie) {
         var seasons = SP.isTv(movie) ? seasonList(movie) : [];
         var season = seasons.length ? seasons[0].n : 0;
 
-        if (cachedResults(movie, season, '')) return;
+        var src = loadWishes().source;
+
+        if (LW.tpb && src !== 'local') LW.tpb.find(movie, season, 0, function () {});
+
+        if (src === 'tpb' || cachedResults(movie, season, '')) return;
 
         runSearch(resultsKey(movie, season, ''), movie, season, '', []);
     }, PREFETCH_DELAY);

@@ -15,6 +15,7 @@ LW.score = (function () {
     var QUALITY_LABEL = { 2160: '4K', 1080: '1080p', 720: '720p', 480: 'SD', 0: '?' };
 
     var DEFAULT_WISHES = {
+        source: 'all',   // где искать: 'all' | 'local' (парсер Лампы: русские и украинские трекеры) | 'tpb' (The Pirate Bay)
         quality: '2160', // '2160' | '1080' | '720' | 'any'
         hdr: 'any',      // 'yes' | 'any' | 'no'
         dv: 'any',       // 'yes' | 'any' | 'no'
@@ -89,7 +90,8 @@ LW.score = (function () {
 
     // ---------------------------------------------------------------- разбор названия
 
-    function langsOf(t, info, movie) {
+    // foreign: раздача с зарубежного трекера (Pirate Bay). Там «Dubbed» не значит русский, а название без пометки языка — оригинал
+    function langsOf(t, info, movie, foreign) {
         var out = [];
         var code;
 
@@ -98,7 +100,13 @@ LW.score = (function () {
         });
 
         // «Дубляж» или «MVO» без пометки языка почти всегда русские: так подписывают раздачи русскоязычные трекеры
-        if (RE.ru.test(t) || ((info.dub || info.mvo) && out.indexOf('uk') < 0)) out.push('ru');
+        if (RE.ru.test(t) || (!foreign && (info.dub || info.mvo) && out.indexOf('uk') < 0)) out.push('ru');
+
+        if (foreign && !out.length) {
+            code = info.dub ? 'en' : (movie && movie.original_language) || 'en';
+            out.push(code);
+            info.orig = !info.dub;
+        }
 
         // «Оригинал» = язык оригинала фильма (из TMDB), по умолчанию английский
         if (RE.orig.test(t)) {
@@ -137,7 +145,7 @@ LW.score = (function () {
         return { from: parseInt(m[1], 10), to: parseInt(m[2], 10), total: parseInt(m[3], 10), complete: parseInt(m[2], 10) >= parseInt(m[3], 10) };
     }
 
-    function parse(title, movie) {
+    function parse(title, movie, foreign) {
         var t = ((title || '') + '').toLowerCase().replace(/ё/g, 'е');
         var info = {
             quality: 0, hdr: false, dv: false, d3: false, cam: false, serial: false,
@@ -171,7 +179,7 @@ LW.score = (function () {
         info.subs = RE.subs.test(t);
         info.dub = RE.dub.test(t);
         info.mvo = RE.mvo.test(t);
-        info.langs = langsOf(t, info, movie);
+        info.langs = langsOf(t, info, movie, foreign);
         info.seasons = seasonsOf(t);
         info.pack = packOf(t);
 
@@ -293,11 +301,13 @@ LW.score = (function () {
     // Оценка одной раздачи
     function evaluate(item, wishes, movie) {
         var w = merge(DEFAULT_WISHES, wishes);
-        var info = parse(item && item.Title, movie);
+        var tpb = !!(item && item.lw_tpb);
+        var info = parse(item && item.Title, movie, tpb);
         var seeds = parseInt(item && item.Seeders, 10) || 0;
         var peers = parseInt(item && item.Peers, 10) || 0;
         var gb = num(item && item.Size) / 1e9;
-        var rel = relevance(item && item.Title, info, movie);
+        // Pirate Bay искали по номеру IMDb: фильм тот, даже если название в раздаче на другом языке
+        var rel = tpb ? 1 : relevance(item && item.Title, info, movie);
         var tv = isTv(movie);
         var parts = [];
         var checks = [];

@@ -530,6 +530,59 @@ const ALL = [A, B, C, D, E, F, G, H, I];
         assert.deepStrictEqual(out, { Title: 'Dark S02', Size: 3e10, Seeders: 5, viewed: true });
     });
 
+    // ----------------------------------------------------------- The Pirate Bay
+    const tpbCtx = vm.createContext({ LW: {}, window: {} });
+
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'tpb.js'), 'utf8'), tpbCtx, { filename: 'tpb.js' });
+
+    const tpb = tpbCtx.LW.tpb;
+    const stream = (title, seeds, size) => ({ infoHash: '224BF45881252643DFC2E71ABC7B2660A21C68C4', title: title + '\n👤 ' + seeds + ' 💾 ' + size + ' ⚙️ ThePirateBay\n🇬🇧' });
+
+    await test('pirate bay: ответ Torrentio превращается в раздачу для Лампы', () => {
+        const [item] = plain(tpb.parse({ streams: [stream('Fight.Club.1999.1080p.BluRay.x264', 890, '1.5 GB'), { title: 'без хеша' }] }, fightClub, 0));
+
+        assert.strictEqual(item.Title, 'Fight.Club.1999.1080p.BluRay.x264');
+        assert.strictEqual(item.Seeders, 890);
+        assert.strictEqual(item.Size, 1.5 * 1024 * 1024 * 1024);
+        assert.strictEqual(item.Tracker, 'The Pirate Bay');
+        assert.ok(item.MagnetUri.indexOf('magnet:?xt=urn:btih:224bf45881252643dfc2e71abc7b2660a21c68c4&') === 0);
+    });
+
+    await test('pirate bay: серия не выбрана — только паки, выбрана — и отдельные серии', () => {
+        const show = { name: 'Тьма', original_name: 'Dark' };
+        const json = { streams: [stream('Dark.S01E01.1080p', 10, '2 GB'), stream('Dark Season 1 Complete 1080p', 20, '2 GB')] };
+
+        assert.strictEqual(tpb.parse(json, show, 0).length, 1);
+        assert.strictEqual(tpb.parse(json, show, 1).length, 2);
+        assert.ok(tpb.urlFor(show, 'tt5753856', 2, 5).endsWith('/series/tt5753856:2:5.json'));
+        assert.ok(tpb.urlFor(fightClub, 'tt0137523', 0, 0).endsWith('/movie/tt0137523.json'));
+    });
+
+    await test('pirate bay: у фильма нет номера IMDb и взять его негде — пустой ответ сразу, поиск заранее не ломается', () => {
+        let got = null;
+
+        tpb.find(fightClub, 0, 0, (items, failed) => { got = [items.length, failed]; });
+
+        assert.deepStrictEqual(got, [0, false]);
+        assert.deepStrictEqual(plain(tpb.cached(fightClub, 0, 0)), []);
+    });
+
+    await test('pirate bay: без пометки языка озвучка оригинальная, Dubbed не считается русским', () => {
+        assert.deepStrictEqual(plain(score.parse('Parasite.2019.1080p', { original_language: 'ko' }, true).langs), ['ko']);
+        assert.deepStrictEqual(plain(score.parse('Parasite 2019 1080p Dubbed', { original_language: 'ko' }, true).langs), ['en']);
+        assert.deepStrictEqual(plain(score.parse('Fight Club 1999 1080p RUS', fightClub, true).langs), ['ru']);
+    });
+
+    await test('pirate bay: чужое название не отсеивает раздачу, найденную по IMDb, а камрип отсеивается', () => {
+        const movie = { original_title: '기생충', title: 'Паразиты', release_date: '2019-05-30', original_language: 'ko' };
+        const ok = Object.assign(R('Parasite.2019.1080p.BluRay.x265', 3, 200, 'The Pirate Bay'), { lw_tpb: true });
+        const cam = Object.assign(R('Parasite.2019.HDCAM', 2, 900, 'The Pirate Bay'), { lw_tpb: true });
+        const r = score.pick([cam, ok], {}, movie);
+
+        assert.strictEqual(r.best.item, ok);
+        assert.strictEqual(r.playable.length, 1);
+    });
+
     results.forEach(([ok, name]) => console.log((ok ? 'PASS  ' : 'FAIL  ') + name));
     const failed = results.filter((r) => !r[0]).length;
     console.log('\n' + (results.length - failed) + '/' + results.length + ' passed');
