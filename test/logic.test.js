@@ -583,6 +583,114 @@ const ALL = [A, B, C, D, E, F, G, H, I];
         assert.strictEqual(r.playable.length, 1);
     });
 
+    // ----------------------------------------------------------- ошибки, исправленные в 1.11.0
+    const film = (title, original_title, year) => ({ id: 1, title, original_title, release_date: year + '-05-13', runtime: 120 });
+    const show = { id: 2, name: 'Во все тяжкие', original_name: 'Breaking Bad', first_air_date: '2008-01-20', number_of_seasons: 5 };
+
+    await test('то ли кино: название целиком, а не кусок текста', () => {
+        const up = film('Вверх', 'Up', 2009);
+        const it = film('Оно', 'It', 2017);
+        const cases = [
+            [up, 'Мне бы в небо / Up in the Air (2009) BDRip 1080p', 0.1],
+            [up, 'Вверх / Up (2009) BDRip 1080p', 1],
+            [up, 'Up.2009.1080p.BluRay.x264', 1],
+            [up, 'Шаг вперёд / Step Up (2009)', 0],
+            [it, 'Оно приходит ночью / It Comes at Night (2017) 1080p', 0.1],
+            [it, '[HDR] Оно / It (2017) 2160p', 1],
+            [film('Начало', 'Inception', 2010), 'rutor.info_Inception_2010_BDRip', 1],
+            [film('Начало', 'Inception', 2010), 'Inception IMAX Edition (2010)', 1],
+            [film('Матрица', 'The Matrix', 1999), 'Matrix.1999.2160p', 1],
+            [film('Амели', 'Amélie', 2001), 'Amelie (2001) BDRip', 1],
+            [film('Чужой', 'Alien', 1979), 'Чужой 3 / Alien 3 (1992)', 0.1],
+            [film('ВАЛЛ·И', 'WALL·E', 2008), 'WALL-E.2008.1080p', 1],
+            [film('Дюна', 'Dune', 2021), 'Дюна / Dune (1984) BDRip', 0.2],
+            [show, 'Breaking Bad 1-5 сезон', 1],
+            [show, 'Breaking Bad The Complete Series', 1],
+            [{ name: 'Лост', original_name: 'Lost' }, 'Lost in Space S01 1080p', 0.1]
+        ];
+
+        cases.forEach(([m, t, want]) => assert.strictEqual(score.relevance(t, score.parse(t, m), m), want, t));
+    });
+
+    await test('то ли кино: «Up in the Air» не выбирается сам вместо «Up», но остаётся в полном списке', () => {
+        const right = R('Вверх / Up (2009) BDRip 1080p', 8, 40);
+        const wrong = R('Мне бы в небо / Up in the Air (2009) BDRip 1080p', 9, 120);
+        const r = score.pick([wrong, right], { quality: '1080' }, film('Вверх', 'Up', 2009));
+
+        assert.strictEqual(r.best.item, right);
+        assert.strictEqual(list.visible(r.ranked, false).length, 2);
+
+        const only = score.pick([wrong], {}, film('Вверх', 'Up', 2009));
+
+        assert.strictEqual(only.best, null);
+    });
+
+    await test('качество: разрешение цифрами важнее слов UHD и 4K', () => {
+        [
+            ['Дюна / Dune (2021) UHD BDRip 1080p | D', 1080], ['Терминатор 2 (1991) BDRip 1080p [4K Remaster]', 1080], ['Dune 2021 1080p UHD BluRay', 1080],
+            ['Dune 2021 UHD BDRemux 2160p HDR', 2160], ['Dune 2021 4K HDR', 2160], ['Dune 3840x2160', 2160], ['Dune 1920х1080', 1080], ['Dune FullHD', 1080], ['Dune DVDRip', 480]
+        ].forEach(([t, q]) => assert.strictEqual(score.parse(t).quality, q, t));
+    });
+
+    await test('серии: что в раздаче, по названию', () => {
+        [
+            ['Breaking.Bad.S01E02.1080p', 2, 2], ['BB S01E01-E07', 1, 7], ['BB S01E01-07 1080p', 1, 7], ['BB S01E02E03', 2, 3], ['BB S01E02-1080p', 2, 2], ['BB 1x05', 5, 5],
+            ['Сезон: 1 / Серии: 1-7 из 7', 1, 7], ['Сезон 1 Серия 5', 5, 5], ['1 сезон 5 серия', 5, 5], ['1 сезон: 1-8 серии из 10', 1, 8], ['Во все тяжкие [01-07 из 07]', 1, 7]
+        ].forEach(([t, from, to]) => assert.deepStrictEqual(plain(score.parse(t).episodes), { from, to }, t));
+
+        ['Сезоны: 1-5 из 5', 'BB S01 1080p BluRay', 'BB S01-S05 complete', 'Dune 1920x1080'].forEach((t) => assert.strictEqual(score.parse(t).episodes, null, t));
+    });
+
+    await test('серии: просили 5-ю — раздача со 2-й не выбирается, сезон целиком выбирается', () => {
+        const single = R('Breaking.Bad.S01E02.1080p.WEB-DL', 2, 400);
+        const pack = R('Breaking Bad S01 1080p BluRay', 30, 60);
+        const r = score.pick([single, pack], { quality: '1080', season: 1, episode: 5 }, show);
+
+        assert.strictEqual(r.best.item, pack);
+        assert.strictEqual(score.pick([single], { quality: '1080', season: 1, episode: 2 }, show).best.item, single);
+    });
+
+    await test('сериал: есть ли следующая серия в той же раздаче', () => {
+        const rec = (Title) => ({ season: 1, episode: 2, item: { Title } });
+        const next = { season: 1, episode: 3 };
+
+        assert.strictEqual(series.covers(rec('Breaking.Bad.S01E02.1080p'), next), false);
+        assert.strictEqual(series.covers(rec('Breaking Bad S01 1080p'), next), true);
+        assert.strictEqual(series.covers(rec('Breaking Bad / Сезон: 1 / Серии: 1-7 из 7'), next), true);
+        assert.strictEqual(series.covers(rec('Breaking Bad S01 1080p'), { season: 2, episode: 1, newSeason: true }), false);
+        assert.strictEqual(series.covers(rec('Breaking Bad S01-S05 1080p'), { season: 2, episode: 1, newSeason: true }), true);
+        assert.strictEqual(series.covers(rec('Breaking Bad 1080p'), { season: 2, episode: 1, newSeason: true }), false);
+    });
+
+    await test('сериал: следующий сезон предлагается, только если он есть и уже вышел', () => {
+        const now = Date.parse('2026-12-16');
+        const rec = { season: 1, episode: 7 };
+        const s2 = (air) => [{ n: 1, episodes: 7 }, { n: 2, episodes: 13, air }];
+
+        assert.deepStrictEqual(plain(series.nextSeason(rec, 95, s2('2009-03-08'), now)), { season: 2, episode: 1, resume: false, newSeason: true });
+        assert.strictEqual(series.nextSeason(rec, 95, s2('2027-03-08'), now), null);
+        assert.strictEqual(series.nextSeason(rec, 40, s2('2009-03-08'), now), null);
+        assert.strictEqual(series.nextSeason(rec, 95, [{ n: 1, episodes: 7 }], now), null);
+        assert.strictEqual(series.label({ season: 2, episode: 1, newSeason: true, search: true }), 'Сезон 2, серия 1 · найти раздачу');
+    });
+
+    await test('замер: скорости хватает с большим запасом — заканчивается раньше срока', async () => {
+        const get = (url, ok) => ok({ download_speed: 10e6, preloaded_bytes: 1, preload_size: 1e12 });
+        const t0 = Date.now();
+        const res = await new Promise((done) => speed.measure({ url: 'u&preload', get, duration: 5000, interval: 10, warmup: 0, enough: 30 }, done));
+
+        assert.strictEqual(res.reason, 'fast');
+        assert.strictEqual(res.avgMbps, 80);
+        assert.ok(Date.now() - t0 < 2000, 'ждали слишком долго');
+    });
+
+    await test('замер: скорости в обрез — идёт до конца срока', async () => {
+        const get = (url, ok) => ok({ download_speed: 2.5e6, preloaded_bytes: 1, preload_size: 1e12 });
+        const res = await new Promise((done) => speed.measure({ url: 'u&preload', get, duration: 120, interval: 10, warmup: 0, enough: 30 }, done));
+
+        assert.strictEqual(res.reason, 'time');
+    });
+
     results.forEach(([ok, name]) => console.log((ok ? 'PASS  ' : 'FAIL  ') + name));
     const failed = results.filter((r) => !r[0]).length;
     console.log('\n' + (results.length - failed) + '/' + results.length + ' passed');

@@ -50,10 +50,14 @@ LW.score = (function () {
     }
 
     var RE = {
-        q2160: word('2160[pi]?|4k|uhd|ultra ?hd|ultrahd'),
-        q1080: word('1080[pi]?|full ?hd|fhd'),
-        q720: word('720[pi]?|hd ?720'),
-        q480: word('480[pi]?|576[pi]?|dvdrip|dvd5|dvd9|sdtv|dvdscr'),
+        // разрешение цифрами важнее слов: «UHD BDRip 1080p» и «1080p [4K Remaster]» — это 1080p
+        res2160: word('(?:\\d{3,4} ?[xх×] ?)?2160[pi]?'),
+        res1080: word('(?:\\d{3,4} ?[xх×] ?)?1080[pi]?'),
+        res720: word('(?:\\d{3,4} ?[xх×] ?)?720[pi]?|hd ?720'),
+        res480: word('(?:\\d{3,4} ?[xх×] ?)?(?:480|576)[pi]?'),
+        q2160: word('4k|uhd|ultra ?hd|ultrahd'),
+        q1080: word('full ?hd|fhd'),
+        q480: word('dvdrip|dvd5|dvd9|sdtv|dvdscr'),
         hdr: word('hdr(?:10\\+|10plus|10|\\+)?|hlg'),
         dv: word('dolby ?vision|dovi|dv'),
         d3: word('3d|sbs|h-?sbs|half-?sbs|half-?ou|h-?ou'),
@@ -145,17 +149,53 @@ LW.score = (function () {
         return { from: parseInt(m[1], 10), to: parseInt(m[2], 10), total: parseInt(m[3], 10), complete: parseInt(m[2], 10) >= parseInt(m[3], 10) };
     }
 
+    // Какие серии в раздаче: { from, to }, или null, если по названию не понять (обычно это сезон целиком)
+    function episodesOf(t) {
+        var m = t.match(/(?:^|[^a-z0-9])s\d{1,2}[ ._-]?e(\d{1,3})((?:-?e\d{1,3}|-\d{1,3}(?![a-z0-9]))*)/);
+        var from, to, rest;
+
+        if (m) {
+            from = to = parseInt(m[1], 10);
+            rest = m[2].match(/\d+/g);
+
+            if (rest) to = parseInt(rest[rest.length - 1], 10);
+        } else {
+            m = t.match(/(?:^|[^a-z0-9])\d{1,2}x(\d{2,3})(?:-(?:\d{1,2}x)?(\d{2,3}))?(?![a-z0-9])/)
+                || t.match(/(?:^|[^а-я])сери[яи]\s*[:№]?\s*(\d{1,3})\s*[-–—]\s*(\d{1,3})/)
+                || t.match(/(?:^|[^а-я])серия\s*[:№]?\s*(\d{1,3})(?!\d)/)
+                || t.match(/(?:^|[^0-9])(\d{1,3})\s*[-–—]\s*(\d{1,3})\s*сери[яи]/)
+                || t.match(/(?:^|[^0-9])(\d{1,3})(?:-?я)?\s*серия/);
+
+            if (!m) {
+                // «[01-08 из 10]», но не «сезоны 1-5 из 5»
+                m = t.match(/(?:^|[^0-9])(\d{1,3})\s*[-–—]\s*(\d{1,3})\s*(?:из|of)\s*\d{1,3}/);
+
+                if (m && /(сезон|season)[а-яa-z]*[\s:]*$/.test(t.slice(0, m.index + 1))) m = null;
+            }
+
+            if (!m) return null;
+
+            from = parseInt(m[1], 10);
+            to = m[2] ? parseInt(m[2], 10) : from;
+        }
+
+        return { from: Math.min(from, to), to: Math.max(from, to) };
+    }
+
     function parse(title, movie, foreign) {
         var t = ((title || '') + '').toLowerCase().replace(/ё/g, 'е');
         var info = {
             quality: 0, hdr: false, dv: false, d3: false, cam: false, serial: false,
             source: '', codec: '', atmos: false, subs: false, dub: false, mvo: false, orig: false,
-            years: [], langs: [], seasons: null, pack: null
+            years: [], langs: [], seasons: null, episodes: null, pack: null
         };
 
-        if (RE.q2160.test(t)) info.quality = 2160;
+        if (RE.res2160.test(t)) info.quality = 2160;
+        else if (RE.res1080.test(t)) info.quality = 1080;
+        else if (RE.res720.test(t)) info.quality = 720;
+        else if (RE.res480.test(t)) info.quality = 480;
+        else if (RE.q2160.test(t)) info.quality = 2160;
         else if (RE.q1080.test(t)) info.quality = 1080;
-        else if (RE.q720.test(t)) info.quality = 720;
         else if (RE.q480.test(t)) info.quality = 480;
 
         info.hdr = RE.hdr.test(t);
@@ -182,6 +222,7 @@ LW.score = (function () {
         info.langs = langsOf(t, info, movie, foreign);
         info.seasons = seasonsOf(t);
         info.pack = packOf(t);
+        info.episodes = episodesOf(t);
 
         var years = t.match(/(?:^|[^0-9])((?:19|20)\d{2})(?=$|[^0-9])/g) || [];
 
@@ -190,8 +231,80 @@ LW.score = (function () {
         return info;
     }
 
-    function normalize(s) {
-        return ((s || '') + '').toLowerCase().replace(/ё/g, 'е').replace(/[^a-z0-9а-я]+/g, '');
+    // ---------------------------------------------------------------- то ли это кино
+
+    function fold(s) {
+        s = ((s || '') + '').toLowerCase().replace(/ё/g, 'е');
+
+        // «Amélie» и «Amelie» — одно и то же
+        if (s.normalize) s = s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').normalize('NFC');
+
+        return s.replace(/['’`]/g, '');
+    }
+
+    // Слова текста. У каждого sep: что стояло перед ним (пробел, точка, «/», скобка...)
+    function wordsOf(text) {
+        var re = /[a-z0-9\u03b1-\u03c9\u0430-\u045f\u0491\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+/g;
+        var t = fold(text);
+        var out = [];
+        var last = 0;
+        var m;
+
+        while ((m = re.exec(t))) {
+            out.push({ w: m[0], sep: t.slice(last, m.index) });
+            last = m.index + m[0].length;
+        }
+
+        return out;
+    }
+
+    // граница между названиями: «Дюна / Dune», «[HDR] Dune», «Дюна - Dune»
+    var SEGMENT = /[\/|\\\[\](){}—–]|\s-\s/;
+
+    // Что может идти сразу за названием: год, качество, источник, сезон, пометка издания
+    var TAIL = /^((19|20)\d{2}|(2160|1080|720|576|480)[pi]?|4k|uhd|fhd|hd|sd|bd|bdrip|bdremux|brrip|remux|blu|bluray|web|webrip|webdl|hdrip|hdtv|dvd|dvdrip|dvd5|dvd9|tvrip|camrip|cam|ts|hdts|telesync|x264|x265|h264|h265|hevc|avc|av1|hdr|hdr10|dv|3d|imax|extended|director|directors|remaster|remastered|unrated|theatrical|edition|cut|final|special|open|matte|repack|proper|internal|limited|multi|dual|rus|eng|ukr|dub|dubbed|mvo|dvo|avo|complete|season|seasons|s\d{1,2}(e\d{1,3})*|e\d{1,3}|\d{1,2}x\d{2,3}|сезон[а-я]*|серия|серии|серий|полныи|лицензия|дубляж|режиссерская|расширенная|театральная|версия|издание)$/;
+
+    function ended(words, j, tv) {
+        var next = words[j + 1];
+
+        if (!next || SEGMENT.test(next.sep) || TAIL.test(next.w)) return true;
+        if (next.w === 'the' && words[j + 2] && words[j + 2].w === 'complete') return true;
+
+        return tv && /^(\d{1,3}|all|все)$/.test(next.w);
+    }
+
+    // 2 = название совпало целиком, 1 = раздача с него начинается, но дальше идут другие слова, 0 = нет
+    function nameMatch(words, name, tv) {
+        var parts = wordsOf(name).map(function (x) { return x.w; });
+        var variants = [parts.join('')];
+        var best = 0;
+
+        if (parts.length > 1 && /^(the|a|an)$/.test(parts[0])) variants.push(parts.slice(1).join(''));
+
+        variants.forEach(function (n) {
+            if (!n || best === 2) return;
+
+            // короткое название из одного слова («Up», «It») ищем только в начале, длинное можно и в середине
+            var anywhere = parts.length > 1 || n.length >= 8;
+            var i, j, acc, start;
+
+            for (i = 0; i < words.length && best < 2; i++) {
+                start = i === 0 || SEGMENT.test(words[i].sep);
+
+                if (!start && !anywhere) continue;
+
+                acc = '';
+
+                for (j = i; j < words.length && acc.length < n.length; j++) acc += words[j].w;
+
+                if (acc !== n) continue;
+
+                if (ended(words, j - 1, tv)) best = 2;
+                else if (start) best = Math.max(best, 1);
+            }
+        });
+
+        return best;
     }
 
     function movieYear(movie) {
@@ -205,23 +318,24 @@ LW.score = (function () {
         return !!(movie && (movie.name || movie.number_of_seasons));
     }
 
-    // Раздача про то же кино? 1 = совпало название и год, 0.7 = только название, 0 = мимо
+    // Раздача про то же кино? 1 = совпало название и год, 0.7 = только название, 0.2 = год чужой,
+    // 0.1 = название только начинается так же («Up in the Air» при поиске «Up»), 0 = мимо
     function relevance(title, info, movie) {
         var names = [movie && movie.original_title, movie && movie.title, movie && movie.name, movie && movie.original_name];
-        var t = normalize(title);
-        var matched = false;
+        var words = wordsOf(title);
+        var tv = isTv(movie);
+        var best = 0;
         var i;
 
-        for (i = 0; i < names.length; i++) {
-            var n = normalize(names[i]);
-
-            if (n.length >= 2 && t.indexOf(n) >= 0) matched = true;
+        for (i = 0; i < names.length && best < 2; i++) {
+            if (names[i]) best = Math.max(best, nameMatch(words, names[i], tv));
         }
 
-        if (!matched) return 0;
+        if (!best) return 0;
+        if (best === 1) return 0.1;
 
         // у сериала годы в названиях раздач разные (на каждый сезон свой), поэтому год не сверяем
-        if (isTv(movie)) return 1;
+        if (tv) return 1;
 
         var year = movieYear(movie);
 
@@ -368,6 +482,17 @@ LW.score = (function () {
             checks.push({ key: 'season', wanted: String(w.season), got: s ? (s.from === s.to ? String(s.from) : s.from + '-' + s.to) : '?', ok: sok });
         }
 
+        // Серия: раздача, в которой заведомо нет нужной серии, не годится совсем
+        if (tv && w.episode > 0 && info.episodes) {
+            var ep = info.episodes;
+            var eok = ep.from <= w.episode && w.episode <= ep.to;
+
+            add('episode', eok ? 12 : -100);
+            checks.push({ key: 'episode', wanted: String(w.episode), got: ep.from === ep.to ? String(ep.from) : ep.from + '-' + ep.to, ok: eok });
+
+            if (!eok) playable = false;
+        }
+
         // 2. Живость, скорость, размер
         add('seeds', Math.min(25, 5 * log2(1 + seeds)));
         add('peers', Math.min(3, log2(1 + Math.max(0, peers - seeds)) / 2));
@@ -401,7 +526,7 @@ LW.score = (function () {
         if (info.d3) add('d3', -50);
         if (info.serial && !tv) add('serial', -40);
 
-        if (rel === 0) add('mismatch', -60);
+        if (rel < 0.2) add('mismatch', -60);
         else if (rel < 0.5) add('year', -40);
 
         var score = 0;
@@ -436,7 +561,8 @@ LW.score = (function () {
     function pick(results, wishes, movie) {
         var w = merge(DEFAULT_WISHES, wishes);
         var ranked = rank(results, w, movie);
-        var playable = ranked.filter(function (e) { return e.playable && e.relevance > 0; });
+        // раздачи, которые лишь начинаются с названия фильма, сами не выбираем: они остаются в полном списке
+        var playable = ranked.filter(function (e) { return e.playable && e.relevance >= 0.2; });
         var best = playable[0] || null;
 
         return {

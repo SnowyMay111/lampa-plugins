@@ -16,7 +16,9 @@ var SP = LW.speed;
 var LL = LW.list;
 
 var STORE_WISHES = 'lw_wishes';
-var STORE_LINE = 'lw_line_peak';
+var STORE_LINE = 'lw_line_peak'; // самая большая скорость из замеров: по ней настраивается TorrServer
+var STORE_CAP = 'lw_line_cap';   // предел интернета для прикидки лагов
+var CAP_SEEDERS = 15;            // со скольких подключённых раздающих медленная скорость говорит об интернете, а не о раздаче
 var STORE_SORT = 'lw_sort';
 var STORE_PREFETCH = 'lw_prefetch';
 var PAGE = 40; // сколько раздач показываем сразу, остальные по кнопке «Показать ещё»
@@ -28,6 +30,9 @@ var TICK_MS = CFG.interval || 1000;
 var SETTLE_MS = CFG.settle === undefined ? 150 : CFG.settle;
 var PREFETCH_DELAY = CFG.prefetchDelay === undefined ? 2000 : CFG.prefetchDelay; // даём карточке отрисоваться, потом ищем
 var PREFETCH_TTL = 10 * 60 * 1000;   // найденное заранее считаем свежим 10 минут
+var JOIN_MS = CFG.joinMs || 20000;   // к поиску, который идёт дольше, не присоединяемся: его мог молча отменить Parser.clear
+var PARSER_GUARD_MS = CFG.parserGuardMs || 60000; // дольше этого ответа парсера не ждём
+var TPB_GRACE_MS = CFG.tpbGraceMs === undefined ? 2000 : CFG.tpbGraceMs; // сколько ждём Pirate Bay, когда у парсера уже есть что показать
 var MISSING_MS = CFG.missingMs === undefined ? 3500 : CFG.missingMs; // через сколько говорим, что нужной серии в раздаче нет
 
 var pending = null;       // запуск, начатый нами: ждём список файлов и нажимаем нужный
@@ -129,7 +134,8 @@ var CHECK_NAME = {
     lang: function (c) { return 'Озвучка: ' + (LANG_NAME[c.wanted] || c.wanted).toLowerCase(); },
     voice: function (c) { return c.wanted === 'dub' ? 'Дубляж' : 'Многоголосая озвучка'; },
     subs: function () { return 'Субтитры'; },
-    season: function (c) { return 'Сезон ' + c.wanted; }
+    season: function (c) { return 'Сезон ' + c.wanted; },
+    episode: function (c) { return 'Серия ' + c.wanted; }
 };
 
 var VERDICT = {
@@ -168,6 +174,18 @@ function noty(text) {
     try { L().Noty.show(text); } catch (e) {}
 }
 
+// Название раздачи и трекер пишет кто угодно, а Лампа вставляет часть текстов как HTML (например, в меню Select).
+// Меняем символы разметки на похожие: тег или выход из атрибута из них уже не собрать.
+function safeItem(item) {
+    if (item) {
+        ['Title', 'title', 'Tracker'].forEach(function (k) {
+            if (typeof item[k] === 'string') item[k] = item[k].replace(/</g, '‹').replace(/>/g, '›').replace(/"/g, '”');
+        });
+    }
+
+    return item;
+}
+
 function shortText(s, n) {
     s = (s || '') + '';
 
@@ -199,9 +217,13 @@ function loadWishes() {
     w.season = 0;
     w.episode = 0;
 
-    try { w.line = parseFloat(L().Storage.get(STORE_LINE, 0)) || 0; } catch (e3) { w.line = 0; }
+    w.line = storedNumber(STORE_CAP);
 
     return w;
+}
+
+function storedNumber(key) {
+    try { return parseFloat(L().Storage.get(key, 0)) || 0; } catch (e) { return 0; }
 }
 
 function saveWishes(w) {
@@ -218,7 +240,7 @@ function seasonList(movie) {
     var out = [];
 
     (movie.seasons || []).forEach(function (s) {
-        if (s && s.season_number > 0) out.push({ n: s.season_number, episodes: s.episode_count || 0 });
+        if (s && s.season_number > 0) out.push({ n: s.season_number, episodes: s.episode_count || 0, air: s.air_date || '' });
     });
 
     if (!out.length && movie.number_of_seasons) {
@@ -515,13 +537,19 @@ function nextFor(movie) {
 
     if (!rec) return null;
 
+    var seasons = seasonList(movie);
+    var percent = LW.series.watchedPercent(movie, rec.season, rec.episode);
     var eps = 0;
 
-    seasonList(movie).forEach(function (x) { if (x.n === rec.season) eps = x.episodes; });
+    seasons.forEach(function (x) { if (x.n === rec.season) eps = x.episodes; });
 
-    var st = LW.series.step(rec, LW.series.watchedPercent(movie, rec.season, rec.episode), eps);
+    var st = LW.series.step(rec, percent, eps) || LW.series.nextSeason(rec, percent, seasons, new Date().getTime());
 
-    return st ? { rec: rec, step: st } : null;
+    if (!st) return null;
+
+    st.search = !st.resume && !LW.series.covers(rec, st);
+
+    return { rec: rec, step: st };
 }
 
 // Кнопка «Серия N · та же раздача» перед «Лучшая раздача»; саму её тогда зовём «Другая раздача»
@@ -558,7 +586,10 @@ function playNext(movie) {
     w.season = n.step.season;
     w.episode = n.step.episode;
 
-    var entry = S.evaluate(n.rec.item, w, movie);
+    // в прежней раздаче этой серии нет: ищем раздачу с ней
+    if (n.step.search) return findAndWatch(movie, w);
+
+    var entry = S.evaluate(safeItem(n.rec.item), w, movie);
     var picked = { wishes: w, best: entry, ranked: [entry], playable: [entry], missed: [], stats: { total: 1, usable: 1, quality: {}, tracker: {} } };
 
     noty('Серия ' + w.episode + ' · ' + briefOf(entry));
@@ -696,7 +727,7 @@ function findAndWatch(movie, w, mode, query, repaired) {
     function onResults(json, ahead) {
         if (my !== runId) return;
 
-        var picked = S.pick((json && json.Results) || [], w, movie);
+        var picked = S.pick(((json && json.Results) || []).map(safeItem), w, movie);
 
         picked.seconds = ahead ? 0 : Math.round((new Date().getTime() - started) / 1000);
         picked.ahead = !!ahead;
@@ -734,7 +765,10 @@ function findAndWatch(movie, w, mode, query, repaired) {
         onBack: function () {
             runId++;
 
+            // Parser.clear отменяет запросы молча, без ответа и без ошибки: ждать их больше нельзя
             try { L().Parser.clear(); } catch (e) {}
+
+            inflight = {};
 
             closeModal();
             backToContent();
@@ -802,6 +836,7 @@ function cachedAll(movie, w, query) {
 }
 
 // Оба источника спрашиваем одновременно. Ошибка только если не из чего выбирать.
+// Если парсер уже нашёл подходящее, а Pirate Bay молчит, ждём его недолго: ответ всё равно ляжет в кеш.
 function getAll(movie, w, query, fresh, ok, fail) {
     var src = sourceFor(w, query);
 
@@ -817,18 +852,35 @@ function getAll(movie, w, query, fresh, ok, fail) {
     var ready = fresh ? null : cachedResults(movie, w.season, query);
     var local = ready ? { value: ready } : null;
     var tpb = null;
+    var over = false;
+    var grace = null;
 
     function end() {
-        if (!local || !tpb) return;
+        if (over || !local) return;
+
+        if (!tpb) {
+            if (!grace && !local.failed && S.pick((local.value && local.value.Results) || [], w, movie).best) grace = setTimeout(function () { tpb = []; end(); }, TPB_GRACE_MS);
+
+            return;
+        }
+
+        over = true;
+        clearTimeout(grace);
+
         if (local.failed && !tpb.length) return fail(local.value);
         if (local.failed) noty(TXT.parserSilent);
 
         ok({ Results: ((!local.failed && local.value && local.value.Results) || []).concat(tpb) });
     }
 
-    LW.tpb.find(movie, w.season, w.episode, function (items) { tpb = items; end(); });
+    LW.tpb.find(movie, w.season, w.episode, function (items) {
+        if (over) return;
 
-    if (ready) return;
+        tpb = items;
+        end();
+    });
+
+    if (ready) return end();
 
     getResults(movie, w.season, query, fresh, function (json) { local = { value: json }; end(); }, function (err) { local = { failed: true, value: err }; end(); });
 }
@@ -858,19 +910,30 @@ function cachedResults(movie, season, query) {
 function getResults(movie, season, query, fresh, ok, fail) {
     var key = resultsKey(movie, season, query);
 
-    if (!fresh && inflight[key]) {
-        inflight[key].push({ ok: ok, fail: fail });
+    var cur = inflight[key];
+
+    if (!fresh && cur && new Date().getTime() - cur.at < JOIN_MS) {
+        cur.push({ ok: ok, fail: fail });
         return;
     }
 
-    runSearch(key, movie, season, query, [{ ok: ok, fail: fail }]);
+    // кто ждал прежний запрос, получит ответ нового
+    runSearch(key, movie, season, query, (cur || []).concat([{ ok: ok, fail: fail }]));
 }
 
 function runSearch(key, movie, season, query, waiters) {
+    var guard = setTimeout(function () { end(true, ''); }, PARSER_GUARD_MS);
+
+    waiters.at = new Date().getTime();
     inflight[key] = waiters;
 
     function end(failed, value) {
-        var list = inflight[key] || [];
+        clearTimeout(guard);
+
+        // поиск отменили или начали заново: этот ответ уже не наш
+        if (inflight[key] !== waiters) return;
+
+        var list = waiters;
         var t = new Date().getTime();
 
         delete inflight[key];
@@ -892,12 +955,36 @@ function runSearch(key, movie, season, query, waiters) {
     }
 }
 
+function searching() {
+    var t = new Date().getTime();
+
+    return Object.keys(inflight).some(function (k) { return t - inflight[k].at < JOIN_MS; });
+}
+
+// Parser.clear зовёт и сама Лампа, например при выходе из своего списка торрентов. Отменённые поиски помечаем:
+// следующий начнёт запрос заново, а не будет ждать ответа, который не придёт.
+function watchParserClear() {
+    var P = L().Parser;
+
+    if (!P || !P.clear || P.clear.lw) return;
+
+    var orig = P.clear;
+
+    P.clear = function () {
+        Object.keys(inflight).forEach(function (k) { inflight[k].at = 0; });
+
+        return orig.apply(this, arguments);
+    };
+
+    P.clear.lw = true;
+}
+
 // Когда карточка открыта, парсер уже можно спросить: к нажатию «Лучшая раздача» ответ будет готов
 function prefetchLater(root, movie) {
     if (!prefetchOn() || !L().Parser) return;
 
     setTimeout(function () {
-        if (!prefetchOn() || Object.keys(inflight).length) return;
+        if (!prefetchOn() || searching()) return;
 
         var seasons = SP.isTv(movie) ? seasonList(movie) : [];
         var season = seasons.length ? seasons[0].n : 0;
@@ -1513,7 +1600,7 @@ function check(p, element, item) {
         onBack: function () { stop(); closeModal(); }
     });
 
-    cancelMeasure = SP.measure({ url: url, get: net.get, duration: MEASURE_MS, interval: TICK_MS, warmup: WARMUP_MS }, function (res) {
+    cancelMeasure = SP.measure({ url: url, get: net.get, duration: MEASURE_MS, interval: TICK_MS, warmup: WARMUP_MS, enough: p.entry.need * 2 }, function (res) {
         if (done) return;
 
         done = true;
@@ -1533,14 +1620,16 @@ function check(p, element, item) {
     });
 }
 
-function rememberLine(res) {
-    var prev = 0;
+// Медленный замер ещё не значит медленный интернет: чаще слабая сама раздача. Предел для прикидки ставим,
+// только если скорости не хватило при многих подключённых раздающих, и поднимаем, как только увидели больше.
+function rememberLine(res, entry) {
+    var cap = storedNumber(STORE_CAP);
+    var slow = res.reason === 'time' && res.seeders >= CAP_SEEDERS && res.avgMbps < entry.need && res.maxMbps >= 3;
 
-    try { prev = parseFloat(L().Storage.get(STORE_LINE, 0)) || 0; } catch (e) {}
-
-    if (res.maxMbps > prev) {
-        try { L().Storage.set(STORE_LINE, res.maxMbps); } catch (e2) {}
-    }
+    try {
+        if (res.maxMbps > storedNumber(STORE_LINE)) L().Storage.set(STORE_LINE, res.maxMbps);
+        if (cap > 0 ? res.maxMbps > cap : slow) L().Storage.set(STORE_CAP, res.maxMbps);
+    } catch (e) {}
 }
 
 function play(item) {
@@ -1550,7 +1639,7 @@ function play(item) {
 function verdictFlow(p, element, item, res) {
     var entry = p.entry;
 
-    if (res.ok) rememberLine(res);
+    if (res.ok) rememberLine(res, entry);
 
     if (!res.ok) {
         if (LW.health) LW.health.note('speed', 'Скорость раздачи измерить не удалось', 'Фильм запущен без проверки скорости');
@@ -1757,6 +1846,7 @@ function start() {
 
     try {
         addStyle();
+        watchParserClear();
 
         Lampa.Listener.follow('full', addButton);
         Lampa.Listener.follow('torrent_file', onTorrentFile);

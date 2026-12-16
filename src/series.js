@@ -115,9 +115,41 @@ LW.series = (function () {
         return { season: rec.season, episode: n, resume: false };
     }
 
+    // Сезон досмотрен: первая серия следующего, если он уже вышел. seasons: [{ n, episodes, air }], now: время в мс
+    function nextSeason(rec, percent, seasons, now) {
+        if (!rec || !(rec.episode > 0) || !(rec.season > 0) || percent < DONE_PERCENT) return null;
+
+        var i, s;
+
+        for (i = 0; i < (seasons || []).length; i++) {
+            s = seasons[i];
+
+            if (s.n === rec.season + 1 && s.episodes > 0 && !(s.air && Date.parse(s.air) > now)) return { season: s.n, episode: 1, resume: false, newSeason: true };
+        }
+
+        return null;
+    }
+
+    // Есть ли предложенная серия в той же раздаче, судя по её названию
+    function covers(rec, s) {
+        if (!LW.score) return !s.newSeason;
+
+        var info = LW.score.parse((rec.item && rec.item.Title) || '');
+        var seasons = info.seasons;
+
+        if (seasons && (s.season < seasons.from || s.season > seasons.to)) return false;
+        if (!seasons && s.newSeason) return false;
+
+        if (info.episodes && (!seasons || seasons.from === seasons.to)) return info.episodes.from <= s.episode && s.episode <= info.episodes.to;
+
+        return true;
+    }
+
     // Надпись на кнопке
     function label(s) {
-        return 'Серия ' + s.episode + (s.resume ? ' · продолжить' : '') + ' · та же раздача';
+        var name = s.newSeason ? 'Сезон ' + s.season + ', серия 1' : 'Серия ' + s.episode;
+
+        return name + (s.resume ? ' · продолжить' : '') + (s.search ? ' · найти раздачу' : ' · та же раздача');
     }
 
     return {
@@ -128,6 +160,8 @@ LW.series = (function () {
         forget: forget,
         watchedPercent: watchedPercent,
         step: step,
+        nextSeason: nextSeason,
+        covers: covers,
         label: label
     };
 })();

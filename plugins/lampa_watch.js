@@ -1,5 +1,5 @@
 /*
- * Lampa Watch 1.10.0
+ * Lampa Watch 1.11.0
  * Подбор лучшей раздачи, прогноз «будет ли лагать», автопереключение TorrServer.
  * Файл собран из src/ командой node build.js. Править нужно исходники, а не этот файл.
  */
@@ -9,7 +9,7 @@
     if (window.lampa_watch_bundle) return;
     window.lampa_watch_bundle = true;
 
-    var LW = { version: '1.10.0' };
+    var LW = { version: '1.11.0' };
     // адрес, с которого загружен файл: диагностика показывает его человеку (currentScript есть только пока файл выполняется)
     try { LW.src = (document.currentScript && document.currentScript.src) || ''; } catch (e) { LW.src = ''; }
 
@@ -709,7 +709,7 @@
                 for (i = 0; i < ranked.length; i++) {
                     var e = ranked[i];
 
-                    if (e === current || !e.playable || e.relevance <= 0) continue;
+                    if (e === current || !e.playable || e.relevance < 0.2) continue;
                     if (current && e.need >= current.need) continue;
                     if (e.need * 1.3 <= haveMbps) return e;
                 }
@@ -720,7 +720,7 @@
                 for (i = 0; i < ranked.length; i++) {
                     var x = ranked[i];
 
-                    if (x === current || !x.playable || x.relevance <= 0) continue;
+                    if (x === current || !x.playable || x.relevance < 0.2) continue;
                     if (current && x.need >= current.need) continue;
                     if (!best || x.need < best.need) best = x;
                 }
@@ -729,8 +729,11 @@
             }
 
             // Реальный замер. Все обращения к сети приходят снаружи (opts.get), чтобы это можно было проверить в тестах.
-            // opts: { url, get(url, ok, fail), duration, interval, warmup, now() }
+            // opts: { url, get(url, ok, fail), duration, interval, warmup, enough, now() }
+            // enough: Мбит/с, которых хватает с большим запасом. Если скорость держится выше, замер кончается раньше срока.
             // done(result), progress(sample)
+            var FAST_SAMPLES = 3;
+
             function measure(opts, done, progress) {
                 var duration = opts.duration || 12000;
                 var interval = opts.interval || 1000;
@@ -752,6 +755,9 @@
 
                     var speeds = samples.map(function (s) { return s.mbps; });
                     var sum = 0;
+
+                    // разгон в начале не считаем: решение принято по последним замерам
+                    if (reason === 'fast') speeds = speeds.slice(-FAST_SAMPLES);
                     var max = 0;
 
                     speeds.forEach(function (x) {
@@ -807,6 +813,7 @@
                         var preloadDone = last.preloadSize > 0 && last.preloaded >= last.preloadSize * 0.95;
 
                         if (preloadDone) return finish('preloaded');
+                        if (opts.enough > 0 && samples.length >= FAST_SAMPLES && samples.slice(-FAST_SAMPLES).every(function (x) { return x.mbps >= opts.enough; })) return finish('fast');
                         if (elapsed >= duration) return finish('time');
 
                         timer = setTimeout(tick, interval);
@@ -1031,10 +1038,14 @@
             }
 
             var RE = {
-                q2160: word('2160[pi]?|4k|uhd|ultra ?hd|ultrahd'),
-                q1080: word('1080[pi]?|full ?hd|fhd'),
-                q720: word('720[pi]?|hd ?720'),
-                q480: word('480[pi]?|576[pi]?|dvdrip|dvd5|dvd9|sdtv|dvdscr'),
+                // разрешение цифрами важнее слов: «UHD BDRip 1080p» и «1080p [4K Remaster]» — это 1080p
+                res2160: word('(?:\\d{3,4} ?[xх×] ?)?2160[pi]?'),
+                res1080: word('(?:\\d{3,4} ?[xх×] ?)?1080[pi]?'),
+                res720: word('(?:\\d{3,4} ?[xх×] ?)?720[pi]?|hd ?720'),
+                res480: word('(?:\\d{3,4} ?[xх×] ?)?(?:480|576)[pi]?'),
+                q2160: word('4k|uhd|ultra ?hd|ultrahd'),
+                q1080: word('full ?hd|fhd'),
+                q480: word('dvdrip|dvd5|dvd9|sdtv|dvdscr'),
                 hdr: word('hdr(?:10\\+|10plus|10|\\+)?|hlg'),
                 dv: word('dolby ?vision|dovi|dv'),
                 d3: word('3d|sbs|h-?sbs|half-?sbs|half-?ou|h-?ou'),
@@ -1126,17 +1137,53 @@
                 return { from: parseInt(m[1], 10), to: parseInt(m[2], 10), total: parseInt(m[3], 10), complete: parseInt(m[2], 10) >= parseInt(m[3], 10) };
             }
 
+            // Какие серии в раздаче: { from, to }, или null, если по названию не понять (обычно это сезон целиком)
+            function episodesOf(t) {
+                var m = t.match(/(?:^|[^a-z0-9])s\d{1,2}[ ._-]?e(\d{1,3})((?:-?e\d{1,3}|-\d{1,3}(?![a-z0-9]))*)/);
+                var from, to, rest;
+
+                if (m) {
+                    from = to = parseInt(m[1], 10);
+                    rest = m[2].match(/\d+/g);
+
+                    if (rest) to = parseInt(rest[rest.length - 1], 10);
+                } else {
+                    m = t.match(/(?:^|[^a-z0-9])\d{1,2}x(\d{2,3})(?:-(?:\d{1,2}x)?(\d{2,3}))?(?![a-z0-9])/)
+                        || t.match(/(?:^|[^а-я])сери[яи]\s*[:№]?\s*(\d{1,3})\s*[-–—]\s*(\d{1,3})/)
+                        || t.match(/(?:^|[^а-я])серия\s*[:№]?\s*(\d{1,3})(?!\d)/)
+                        || t.match(/(?:^|[^0-9])(\d{1,3})\s*[-–—]\s*(\d{1,3})\s*сери[яи]/)
+                        || t.match(/(?:^|[^0-9])(\d{1,3})(?:-?я)?\s*серия/);
+
+                    if (!m) {
+                        // «[01-08 из 10]», но не «сезоны 1-5 из 5»
+                        m = t.match(/(?:^|[^0-9])(\d{1,3})\s*[-–—]\s*(\d{1,3})\s*(?:из|of)\s*\d{1,3}/);
+
+                        if (m && /(сезон|season)[а-яa-z]*[\s:]*$/.test(t.slice(0, m.index + 1))) m = null;
+                    }
+
+                    if (!m) return null;
+
+                    from = parseInt(m[1], 10);
+                    to = m[2] ? parseInt(m[2], 10) : from;
+                }
+
+                return { from: Math.min(from, to), to: Math.max(from, to) };
+            }
+
             function parse(title, movie, foreign) {
                 var t = ((title || '') + '').toLowerCase().replace(/ё/g, 'е');
                 var info = {
                     quality: 0, hdr: false, dv: false, d3: false, cam: false, serial: false,
                     source: '', codec: '', atmos: false, subs: false, dub: false, mvo: false, orig: false,
-                    years: [], langs: [], seasons: null, pack: null
+                    years: [], langs: [], seasons: null, episodes: null, pack: null
                 };
 
-                if (RE.q2160.test(t)) info.quality = 2160;
+                if (RE.res2160.test(t)) info.quality = 2160;
+                else if (RE.res1080.test(t)) info.quality = 1080;
+                else if (RE.res720.test(t)) info.quality = 720;
+                else if (RE.res480.test(t)) info.quality = 480;
+                else if (RE.q2160.test(t)) info.quality = 2160;
                 else if (RE.q1080.test(t)) info.quality = 1080;
-                else if (RE.q720.test(t)) info.quality = 720;
                 else if (RE.q480.test(t)) info.quality = 480;
 
                 info.hdr = RE.hdr.test(t);
@@ -1163,6 +1210,7 @@
                 info.langs = langsOf(t, info, movie, foreign);
                 info.seasons = seasonsOf(t);
                 info.pack = packOf(t);
+                info.episodes = episodesOf(t);
 
                 var years = t.match(/(?:^|[^0-9])((?:19|20)\d{2})(?=$|[^0-9])/g) || [];
 
@@ -1171,8 +1219,80 @@
                 return info;
             }
 
-            function normalize(s) {
-                return ((s || '') + '').toLowerCase().replace(/ё/g, 'е').replace(/[^a-z0-9а-я]+/g, '');
+            // ---------------------------------------------------------------- то ли это кино
+
+            function fold(s) {
+                s = ((s || '') + '').toLowerCase().replace(/ё/g, 'е');
+
+                // «Amélie» и «Amelie» — одно и то же
+                if (s.normalize) s = s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').normalize('NFC');
+
+                return s.replace(/['’`]/g, '');
+            }
+
+            // Слова текста. У каждого sep: что стояло перед ним (пробел, точка, «/», скобка...)
+            function wordsOf(text) {
+                var re = /[a-z0-9\u03b1-\u03c9\u0430-\u045f\u0491\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+/g;
+                var t = fold(text);
+                var out = [];
+                var last = 0;
+                var m;
+
+                while ((m = re.exec(t))) {
+                    out.push({ w: m[0], sep: t.slice(last, m.index) });
+                    last = m.index + m[0].length;
+                }
+
+                return out;
+            }
+
+            // граница между названиями: «Дюна / Dune», «[HDR] Dune», «Дюна - Dune»
+            var SEGMENT = /[\/|\\\[\](){}—–]|\s-\s/;
+
+            // Что может идти сразу за названием: год, качество, источник, сезон, пометка издания
+            var TAIL = /^((19|20)\d{2}|(2160|1080|720|576|480)[pi]?|4k|uhd|fhd|hd|sd|bd|bdrip|bdremux|brrip|remux|blu|bluray|web|webrip|webdl|hdrip|hdtv|dvd|dvdrip|dvd5|dvd9|tvrip|camrip|cam|ts|hdts|telesync|x264|x265|h264|h265|hevc|avc|av1|hdr|hdr10|dv|3d|imax|extended|director|directors|remaster|remastered|unrated|theatrical|edition|cut|final|special|open|matte|repack|proper|internal|limited|multi|dual|rus|eng|ukr|dub|dubbed|mvo|dvo|avo|complete|season|seasons|s\d{1,2}(e\d{1,3})*|e\d{1,3}|\d{1,2}x\d{2,3}|сезон[а-я]*|серия|серии|серий|полныи|лицензия|дубляж|режиссерская|расширенная|театральная|версия|издание)$/;
+
+            function ended(words, j, tv) {
+                var next = words[j + 1];
+
+                if (!next || SEGMENT.test(next.sep) || TAIL.test(next.w)) return true;
+                if (next.w === 'the' && words[j + 2] && words[j + 2].w === 'complete') return true;
+
+                return tv && /^(\d{1,3}|all|все)$/.test(next.w);
+            }
+
+            // 2 = название совпало целиком, 1 = раздача с него начинается, но дальше идут другие слова, 0 = нет
+            function nameMatch(words, name, tv) {
+                var parts = wordsOf(name).map(function (x) { return x.w; });
+                var variants = [parts.join('')];
+                var best = 0;
+
+                if (parts.length > 1 && /^(the|a|an)$/.test(parts[0])) variants.push(parts.slice(1).join(''));
+
+                variants.forEach(function (n) {
+                    if (!n || best === 2) return;
+
+                    // короткое название из одного слова («Up», «It») ищем только в начале, длинное можно и в середине
+                    var anywhere = parts.length > 1 || n.length >= 8;
+                    var i, j, acc, start;
+
+                    for (i = 0; i < words.length && best < 2; i++) {
+                        start = i === 0 || SEGMENT.test(words[i].sep);
+
+                        if (!start && !anywhere) continue;
+
+                        acc = '';
+
+                        for (j = i; j < words.length && acc.length < n.length; j++) acc += words[j].w;
+
+                        if (acc !== n) continue;
+
+                        if (ended(words, j - 1, tv)) best = 2;
+                        else if (start) best = Math.max(best, 1);
+                    }
+                });
+
+                return best;
             }
 
             function movieYear(movie) {
@@ -1186,23 +1306,24 @@
                 return !!(movie && (movie.name || movie.number_of_seasons));
             }
 
-            // Раздача про то же кино? 1 = совпало название и год, 0.7 = только название, 0 = мимо
+            // Раздача про то же кино? 1 = совпало название и год, 0.7 = только название, 0.2 = год чужой,
+            // 0.1 = название только начинается так же («Up in the Air» при поиске «Up»), 0 = мимо
             function relevance(title, info, movie) {
                 var names = [movie && movie.original_title, movie && movie.title, movie && movie.name, movie && movie.original_name];
-                var t = normalize(title);
-                var matched = false;
+                var words = wordsOf(title);
+                var tv = isTv(movie);
+                var best = 0;
                 var i;
 
-                for (i = 0; i < names.length; i++) {
-                    var n = normalize(names[i]);
-
-                    if (n.length >= 2 && t.indexOf(n) >= 0) matched = true;
+                for (i = 0; i < names.length && best < 2; i++) {
+                    if (names[i]) best = Math.max(best, nameMatch(words, names[i], tv));
                 }
 
-                if (!matched) return 0;
+                if (!best) return 0;
+                if (best === 1) return 0.1;
 
                 // у сериала годы в названиях раздач разные (на каждый сезон свой), поэтому год не сверяем
-                if (isTv(movie)) return 1;
+                if (tv) return 1;
 
                 var year = movieYear(movie);
 
@@ -1349,6 +1470,17 @@
                     checks.push({ key: 'season', wanted: String(w.season), got: s ? (s.from === s.to ? String(s.from) : s.from + '-' + s.to) : '?', ok: sok });
                 }
 
+                // Серия: раздача, в которой заведомо нет нужной серии, не годится совсем
+                if (tv && w.episode > 0 && info.episodes) {
+                    var ep = info.episodes;
+                    var eok = ep.from <= w.episode && w.episode <= ep.to;
+
+                    add('episode', eok ? 12 : -100);
+                    checks.push({ key: 'episode', wanted: String(w.episode), got: ep.from === ep.to ? String(ep.from) : ep.from + '-' + ep.to, ok: eok });
+
+                    if (!eok) playable = false;
+                }
+
                 // 2. Живость, скорость, размер
                 add('seeds', Math.min(25, 5 * log2(1 + seeds)));
                 add('peers', Math.min(3, log2(1 + Math.max(0, peers - seeds)) / 2));
@@ -1382,7 +1514,7 @@
                 if (info.d3) add('d3', -50);
                 if (info.serial && !tv) add('serial', -40);
 
-                if (rel === 0) add('mismatch', -60);
+                if (rel < 0.2) add('mismatch', -60);
                 else if (rel < 0.5) add('year', -40);
 
                 var score = 0;
@@ -1417,7 +1549,8 @@
             function pick(results, wishes, movie) {
                 var w = merge(DEFAULT_WISHES, wishes);
                 var ranked = rank(results, w, movie);
-                var playable = ranked.filter(function (e) { return e.playable && e.relevance > 0; });
+                // раздачи, которые лишь начинаются с названия фильма, сами не выбираем: они остаются в полном списке
+                var playable = ranked.filter(function (e) { return e.playable && e.relevance >= 0.2; });
                 var best = playable[0] || null;
 
                 return {
@@ -1593,9 +1726,41 @@
                 return { season: rec.season, episode: n, resume: false };
             }
 
+            // Сезон досмотрен: первая серия следующего, если он уже вышел. seasons: [{ n, episodes, air }], now: время в мс
+            function nextSeason(rec, percent, seasons, now) {
+                if (!rec || !(rec.episode > 0) || !(rec.season > 0) || percent < DONE_PERCENT) return null;
+
+                var i, s;
+
+                for (i = 0; i < (seasons || []).length; i++) {
+                    s = seasons[i];
+
+                    if (s.n === rec.season + 1 && s.episodes > 0 && !(s.air && Date.parse(s.air) > now)) return { season: s.n, episode: 1, resume: false, newSeason: true };
+                }
+
+                return null;
+            }
+
+            // Есть ли предложенная серия в той же раздаче, судя по её названию
+            function covers(rec, s) {
+                if (!LW.score) return !s.newSeason;
+
+                var info = LW.score.parse((rec.item && rec.item.Title) || '');
+                var seasons = info.seasons;
+
+                if (seasons && (s.season < seasons.from || s.season > seasons.to)) return false;
+                if (!seasons && s.newSeason) return false;
+
+                if (info.episodes && (!seasons || seasons.from === seasons.to)) return info.episodes.from <= s.episode && s.episode <= info.episodes.to;
+
+                return true;
+            }
+
             // Надпись на кнопке
             function label(s) {
-                return 'Серия ' + s.episode + (s.resume ? ' · продолжить' : '') + ' · та же раздача';
+                var name = s.newSeason ? 'Сезон ' + s.season + ', серия 1' : 'Серия ' + s.episode;
+
+                return name + (s.resume ? ' · продолжить' : '') + (s.search ? ' · найти раздачу' : ' · та же раздача');
             }
 
             return {
@@ -1606,6 +1771,8 @@
                 forget: forget,
                 watchedPercent: watchedPercent,
                 step: step,
+                nextSeason: nextSeason,
+                covers: covers,
                 label: label
             };
         })();
@@ -4196,7 +4363,9 @@
         var LL = LW.list;
 
         var STORE_WISHES = 'lw_wishes';
-        var STORE_LINE = 'lw_line_peak';
+        var STORE_LINE = 'lw_line_peak'; // самая большая скорость из замеров: по ней настраивается TorrServer
+        var STORE_CAP = 'lw_line_cap';   // предел интернета для прикидки лагов
+        var CAP_SEEDERS = 15;            // со скольких подключённых раздающих медленная скорость говорит об интернете, а не о раздаче
         var STORE_SORT = 'lw_sort';
         var STORE_PREFETCH = 'lw_prefetch';
         var PAGE = 40; // сколько раздач показываем сразу, остальные по кнопке «Показать ещё»
@@ -4208,6 +4377,9 @@
         var SETTLE_MS = CFG.settle === undefined ? 150 : CFG.settle;
         var PREFETCH_DELAY = CFG.prefetchDelay === undefined ? 2000 : CFG.prefetchDelay; // даём карточке отрисоваться, потом ищем
         var PREFETCH_TTL = 10 * 60 * 1000;   // найденное заранее считаем свежим 10 минут
+        var JOIN_MS = CFG.joinMs || 20000;   // к поиску, который идёт дольше, не присоединяемся: его мог молча отменить Parser.clear
+        var PARSER_GUARD_MS = CFG.parserGuardMs || 60000; // дольше этого ответа парсера не ждём
+        var TPB_GRACE_MS = CFG.tpbGraceMs === undefined ? 2000 : CFG.tpbGraceMs; // сколько ждём Pirate Bay, когда у парсера уже есть что показать
         var MISSING_MS = CFG.missingMs === undefined ? 3500 : CFG.missingMs; // через сколько говорим, что нужной серии в раздаче нет
 
         var pending = null;       // запуск, начатый нами: ждём список файлов и нажимаем нужный
@@ -4309,7 +4481,8 @@
             lang: function (c) { return 'Озвучка: ' + (LANG_NAME[c.wanted] || c.wanted).toLowerCase(); },
             voice: function (c) { return c.wanted === 'dub' ? 'Дубляж' : 'Многоголосая озвучка'; },
             subs: function () { return 'Субтитры'; },
-            season: function (c) { return 'Сезон ' + c.wanted; }
+            season: function (c) { return 'Сезон ' + c.wanted; },
+            episode: function (c) { return 'Серия ' + c.wanted; }
         };
 
         var VERDICT = {
@@ -4348,6 +4521,18 @@
             try { L().Noty.show(text); } catch (e) {}
         }
 
+        // Название раздачи и трекер пишет кто угодно, а Лампа вставляет часть текстов как HTML (например, в меню Select).
+        // Меняем символы разметки на похожие: тег или выход из атрибута из них уже не собрать.
+        function safeItem(item) {
+            if (item) {
+                ['Title', 'title', 'Tracker'].forEach(function (k) {
+                    if (typeof item[k] === 'string') item[k] = item[k].replace(/</g, '‹').replace(/>/g, '›').replace(/"/g, '”');
+                });
+            }
+
+            return item;
+        }
+
         function shortText(s, n) {
             s = (s || '') + '';
 
@@ -4379,9 +4564,13 @@
             w.season = 0;
             w.episode = 0;
 
-            try { w.line = parseFloat(L().Storage.get(STORE_LINE, 0)) || 0; } catch (e3) { w.line = 0; }
+            w.line = storedNumber(STORE_CAP);
 
             return w;
+        }
+
+        function storedNumber(key) {
+            try { return parseFloat(L().Storage.get(key, 0)) || 0; } catch (e) { return 0; }
         }
 
         function saveWishes(w) {
@@ -4398,7 +4587,7 @@
             var out = [];
 
             (movie.seasons || []).forEach(function (s) {
-                if (s && s.season_number > 0) out.push({ n: s.season_number, episodes: s.episode_count || 0 });
+                if (s && s.season_number > 0) out.push({ n: s.season_number, episodes: s.episode_count || 0, air: s.air_date || '' });
             });
 
             if (!out.length && movie.number_of_seasons) {
@@ -4695,13 +4884,19 @@
 
             if (!rec) return null;
 
+            var seasons = seasonList(movie);
+            var percent = LW.series.watchedPercent(movie, rec.season, rec.episode);
             var eps = 0;
 
-            seasonList(movie).forEach(function (x) { if (x.n === rec.season) eps = x.episodes; });
+            seasons.forEach(function (x) { if (x.n === rec.season) eps = x.episodes; });
 
-            var st = LW.series.step(rec, LW.series.watchedPercent(movie, rec.season, rec.episode), eps);
+            var st = LW.series.step(rec, percent, eps) || LW.series.nextSeason(rec, percent, seasons, new Date().getTime());
 
-            return st ? { rec: rec, step: st } : null;
+            if (!st) return null;
+
+            st.search = !st.resume && !LW.series.covers(rec, st);
+
+            return { rec: rec, step: st };
         }
 
         // Кнопка «Серия N · та же раздача» перед «Лучшая раздача»; саму её тогда зовём «Другая раздача»
@@ -4738,7 +4933,10 @@
             w.season = n.step.season;
             w.episode = n.step.episode;
 
-            var entry = S.evaluate(n.rec.item, w, movie);
+            // в прежней раздаче этой серии нет: ищем раздачу с ней
+            if (n.step.search) return findAndWatch(movie, w);
+
+            var entry = S.evaluate(safeItem(n.rec.item), w, movie);
             var picked = { wishes: w, best: entry, ranked: [entry], playable: [entry], missed: [], stats: { total: 1, usable: 1, quality: {}, tracker: {} } };
 
             noty('Серия ' + w.episode + ' · ' + briefOf(entry));
@@ -4876,7 +5074,7 @@
             function onResults(json, ahead) {
                 if (my !== runId) return;
 
-                var picked = S.pick((json && json.Results) || [], w, movie);
+                var picked = S.pick(((json && json.Results) || []).map(safeItem), w, movie);
 
                 picked.seconds = ahead ? 0 : Math.round((new Date().getTime() - started) / 1000);
                 picked.ahead = !!ahead;
@@ -4914,7 +5112,10 @@
                 onBack: function () {
                     runId++;
 
+                    // Parser.clear отменяет запросы молча, без ответа и без ошибки: ждать их больше нельзя
                     try { L().Parser.clear(); } catch (e) {}
+
+                    inflight = {};
 
                     closeModal();
                     backToContent();
@@ -4982,6 +5183,7 @@
         }
 
         // Оба источника спрашиваем одновременно. Ошибка только если не из чего выбирать.
+        // Если парсер уже нашёл подходящее, а Pirate Bay молчит, ждём его недолго: ответ всё равно ляжет в кеш.
         function getAll(movie, w, query, fresh, ok, fail) {
             var src = sourceFor(w, query);
 
@@ -4997,18 +5199,35 @@
             var ready = fresh ? null : cachedResults(movie, w.season, query);
             var local = ready ? { value: ready } : null;
             var tpb = null;
+            var over = false;
+            var grace = null;
 
             function end() {
-                if (!local || !tpb) return;
+                if (over || !local) return;
+
+                if (!tpb) {
+                    if (!grace && !local.failed && S.pick((local.value && local.value.Results) || [], w, movie).best) grace = setTimeout(function () { tpb = []; end(); }, TPB_GRACE_MS);
+
+                    return;
+                }
+
+                over = true;
+                clearTimeout(grace);
+
                 if (local.failed && !tpb.length) return fail(local.value);
                 if (local.failed) noty(TXT.parserSilent);
 
                 ok({ Results: ((!local.failed && local.value && local.value.Results) || []).concat(tpb) });
             }
 
-            LW.tpb.find(movie, w.season, w.episode, function (items) { tpb = items; end(); });
+            LW.tpb.find(movie, w.season, w.episode, function (items) {
+                if (over) return;
 
-            if (ready) return;
+                tpb = items;
+                end();
+            });
+
+            if (ready) return end();
 
             getResults(movie, w.season, query, fresh, function (json) { local = { value: json }; end(); }, function (err) { local = { failed: true, value: err }; end(); });
         }
@@ -5038,19 +5257,30 @@
         function getResults(movie, season, query, fresh, ok, fail) {
             var key = resultsKey(movie, season, query);
 
-            if (!fresh && inflight[key]) {
-                inflight[key].push({ ok: ok, fail: fail });
+            var cur = inflight[key];
+
+            if (!fresh && cur && new Date().getTime() - cur.at < JOIN_MS) {
+                cur.push({ ok: ok, fail: fail });
                 return;
             }
 
-            runSearch(key, movie, season, query, [{ ok: ok, fail: fail }]);
+            // кто ждал прежний запрос, получит ответ нового
+            runSearch(key, movie, season, query, (cur || []).concat([{ ok: ok, fail: fail }]));
         }
 
         function runSearch(key, movie, season, query, waiters) {
+            var guard = setTimeout(function () { end(true, ''); }, PARSER_GUARD_MS);
+
+            waiters.at = new Date().getTime();
             inflight[key] = waiters;
 
             function end(failed, value) {
-                var list = inflight[key] || [];
+                clearTimeout(guard);
+
+                // поиск отменили или начали заново: этот ответ уже не наш
+                if (inflight[key] !== waiters) return;
+
+                var list = waiters;
                 var t = new Date().getTime();
 
                 delete inflight[key];
@@ -5072,12 +5302,36 @@
             }
         }
 
+        function searching() {
+            var t = new Date().getTime();
+
+            return Object.keys(inflight).some(function (k) { return t - inflight[k].at < JOIN_MS; });
+        }
+
+        // Parser.clear зовёт и сама Лампа, например при выходе из своего списка торрентов. Отменённые поиски помечаем:
+        // следующий начнёт запрос заново, а не будет ждать ответа, который не придёт.
+        function watchParserClear() {
+            var P = L().Parser;
+
+            if (!P || !P.clear || P.clear.lw) return;
+
+            var orig = P.clear;
+
+            P.clear = function () {
+                Object.keys(inflight).forEach(function (k) { inflight[k].at = 0; });
+
+                return orig.apply(this, arguments);
+            };
+
+            P.clear.lw = true;
+        }
+
         // Когда карточка открыта, парсер уже можно спросить: к нажатию «Лучшая раздача» ответ будет готов
         function prefetchLater(root, movie) {
             if (!prefetchOn() || !L().Parser) return;
 
             setTimeout(function () {
-                if (!prefetchOn() || Object.keys(inflight).length) return;
+                if (!prefetchOn() || searching()) return;
 
                 var seasons = SP.isTv(movie) ? seasonList(movie) : [];
                 var season = seasons.length ? seasons[0].n : 0;
@@ -5693,7 +5947,7 @@
                 onBack: function () { stop(); closeModal(); }
             });
 
-            cancelMeasure = SP.measure({ url: url, get: net.get, duration: MEASURE_MS, interval: TICK_MS, warmup: WARMUP_MS }, function (res) {
+            cancelMeasure = SP.measure({ url: url, get: net.get, duration: MEASURE_MS, interval: TICK_MS, warmup: WARMUP_MS, enough: p.entry.need * 2 }, function (res) {
                 if (done) return;
 
                 done = true;
@@ -5713,14 +5967,16 @@
             });
         }
 
-        function rememberLine(res) {
-            var prev = 0;
+        // Медленный замер ещё не значит медленный интернет: чаще слабая сама раздача. Предел для прикидки ставим,
+        // только если скорости не хватило при многих подключённых раздающих, и поднимаем, как только увидели больше.
+        function rememberLine(res, entry) {
+            var cap = storedNumber(STORE_CAP);
+            var slow = res.reason === 'time' && res.seeders >= CAP_SEEDERS && res.avgMbps < entry.need && res.maxMbps >= 3;
 
-            try { prev = parseFloat(L().Storage.get(STORE_LINE, 0)) || 0; } catch (e) {}
-
-            if (res.maxMbps > prev) {
-                try { L().Storage.set(STORE_LINE, res.maxMbps); } catch (e2) {}
-            }
+            try {
+                if (res.maxMbps > storedNumber(STORE_LINE)) L().Storage.set(STORE_LINE, res.maxMbps);
+                if (cap > 0 ? res.maxMbps > cap : slow) L().Storage.set(STORE_CAP, res.maxMbps);
+            } catch (e) {}
         }
 
         function play(item) {
@@ -5730,7 +5986,7 @@
         function verdictFlow(p, element, item, res) {
             var entry = p.entry;
 
-            if (res.ok) rememberLine(res);
+            if (res.ok) rememberLine(res, entry);
 
             if (!res.ok) {
                 if (LW.health) LW.health.note('speed', 'Скорость раздачи измерить не удалось', 'Фильм запущен без проверки скорости');
@@ -5937,6 +6193,7 @@
 
             try {
                 addStyle();
+                watchParserClear();
 
                 Lampa.Listener.follow('full', addButton);
                 Lampa.Listener.follow('torrent_file', onTorrentFile);

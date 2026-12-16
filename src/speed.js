@@ -99,7 +99,7 @@ LW.speed = (function () {
         for (i = 0; i < ranked.length; i++) {
             var e = ranked[i];
 
-            if (e === current || !e.playable || e.relevance <= 0) continue;
+            if (e === current || !e.playable || e.relevance < 0.2) continue;
             if (current && e.need >= current.need) continue;
             if (e.need * 1.3 <= haveMbps) return e;
         }
@@ -110,7 +110,7 @@ LW.speed = (function () {
         for (i = 0; i < ranked.length; i++) {
             var x = ranked[i];
 
-            if (x === current || !x.playable || x.relevance <= 0) continue;
+            if (x === current || !x.playable || x.relevance < 0.2) continue;
             if (current && x.need >= current.need) continue;
             if (!best || x.need < best.need) best = x;
         }
@@ -119,8 +119,11 @@ LW.speed = (function () {
     }
 
     // Реальный замер. Все обращения к сети приходят снаружи (opts.get), чтобы это можно было проверить в тестах.
-    // opts: { url, get(url, ok, fail), duration, interval, warmup, now() }
+    // opts: { url, get(url, ok, fail), duration, interval, warmup, enough, now() }
+    // enough: Мбит/с, которых хватает с большим запасом. Если скорость держится выше, замер кончается раньше срока.
     // done(result), progress(sample)
+    var FAST_SAMPLES = 3;
+
     function measure(opts, done, progress) {
         var duration = opts.duration || 12000;
         var interval = opts.interval || 1000;
@@ -142,6 +145,9 @@ LW.speed = (function () {
 
             var speeds = samples.map(function (s) { return s.mbps; });
             var sum = 0;
+
+            // разгон в начале не считаем: решение принято по последним замерам
+            if (reason === 'fast') speeds = speeds.slice(-FAST_SAMPLES);
             var max = 0;
 
             speeds.forEach(function (x) {
@@ -197,6 +203,7 @@ LW.speed = (function () {
                 var preloadDone = last.preloadSize > 0 && last.preloaded >= last.preloadSize * 0.95;
 
                 if (preloadDone) return finish('preloaded');
+                if (opts.enough > 0 && samples.length >= FAST_SAMPLES && samples.slice(-FAST_SAMPLES).every(function (x) { return x.mbps >= opts.enough; })) return finish('fast');
                 if (elapsed >= duration) return finish('time');
 
                 timer = setTimeout(tick, interval);

@@ -138,6 +138,8 @@ function makeEnv(opts) {
                     }, 2);
                 }
 
+                if (/torrentio/.test(url) && opts.tpb) return opts.tpb(url, ok, fail);
+
                 calls.stat.push(url);
                 setTimeout(() => {
                     const stat = opts.stat ? opts.stat(url) : { download_speed: 8e6, active_peers: 20, connected_seeders: 9, preloaded_bytes: 1, preload_size: 1e9 };
@@ -176,7 +178,7 @@ function makeEnv(opts) {
     win.lampa_watch_config = Object.assign({ measureMs: 150, warmup: 20, interval: 15, settle: 5, verifyDelay: 5, tuneMs: 400, prefetchDelay: 600000, fpsMs: 120, missingMs: 80, reserveStallMs: 400 }, opts.config);
 
     // Модули собираются так же, как в build.js
-    const parts = opts.bundle ? [fs.readFileSync(BUNDLE, 'utf8')] : ['health', 'speed', 'score', 'series', 'list', 'parser', 'tune', 'watch', 'setup'].map((name) =>
+    const parts = opts.bundle ? [fs.readFileSync(BUNDLE, 'utf8')] : ['health', 'speed', 'score', 'series', 'list', 'parser', 'tune', 'tpb', 'watch', 'setup'].map((name) =>
         'var LW = window.__LW = window.__LW || {};\n(function (LW) {\n\'use strict\';\n' + fs.readFileSync(path.join(SRC, name + '.js'), 'utf8') + '\n})(LW);');
 
     parts.forEach((code) => win.eval(code));
@@ -1230,8 +1232,8 @@ async function test(name, fn) {
 
     const DARK = [R('Тьма / Dark (2019) S02 WEB-DL 1080p Rus Дубляж', 30, 60)];
     const darkFiles = (upTo) => () => Array.from({ length: upTo }, (x, i) => ({ id: i + 1, path: 'Dark.S02/Dark.S02E' + (i + 1) + '.mkv', length: 3 * GB, season: 2, episode: i + 1 }));
-    const watchEpisode = async (env, n) => {
-        env.card(SERIES).find('.lw-watch-btn').trigger('hover:enter');
+    const watchEpisode = async (env, n, show) => {
+        env.card(show || SERIES).find('.lw-watch-btn').trigger('hover:enter');
         env.row('Сезон').trigger('hover:enter'); // сезон 2
         env.row('Серия').trigger('hover:enter');
         env.calls.selects[env.calls.selects.length - 1].onSelect(env.calls.selects[env.calls.selects.length - 1].items[n]);
@@ -1287,7 +1289,7 @@ async function test(name, fn) {
         assert.strictEqual(next, 'Серия 7 · продолжить · та же раздача', 'запись должна сместиться на серию 7: ' + next);
     });
 
-    await test('сериал: конец сезона: следующей серии нет, кнопка снова «Лучшая раздача»', async () => {
+    await test('сериал: конец сезона: предлагаем первую серию следующего сезона', async () => {
         const state = { pct: 0 };
         const env = makeEnv({ parser: (o, ok) => ok({ Results: DARK }), files: darkFiles(10), watched: () => state.pct });
 
@@ -1295,8 +1297,149 @@ async function test(name, fn) {
         state.pct = 99;
 
         const root = env.card(SERIES);
+        assert.strictEqual(root.find('.lw-next-btn span').text(), 'Сезон 3, серия 1 · найти раздачу');
+
+        const searched = env.calls.parser.length;
+        root.find('.lw-next-btn').trigger('hover:enter');
+        await waitFor(() => env.calls.parser.length > searched, 1500, 'поиск третьего сезона');
+        assert.ok(env.calls.parser[env.calls.parser.length - 1].search.indexOf('S03') >= 0);
+    });
+
+    await test('сериал: конец последнего сезона: кнопка снова «Лучшая раздача»', async () => {
+        const state = { pct: 0 };
+        const short = Object.assign({}, SERIES, { number_of_seasons: 2, seasons: SERIES.seasons.slice(0, 3) });
+        const env = makeEnv({ parser: (o, ok) => ok({ Results: DARK }), files: darkFiles(10), watched: () => state.pct });
+
+        await watchEpisode(env, 8, short);
+        state.pct = 99;
+
+        const root = env.card(short);
         assert.strictEqual(root.find('.lw-next-btn').length, 0);
         assert.strictEqual(root.find('.lw-watch-btn span').text(), 'Лучшая раздача');
+    });
+
+    await test('сериал: раздача из одной серии: для следующей предлагаем поиск, а не ту же раздачу', async () => {
+        const state = { upTo: 0 };
+        const env = makeEnv({
+            parser: (o, ok) => ok({ Results: [R('Тьма / Dark (2019) S02E06 WEB-DL 1080p Rus Дубляж', 3, 60)] }),
+            files: () => [{ id: 1, path: 'Dark.S02E06.mkv', length: 3 * GB, season: 2, episode: 6 }],
+            watched: (s, e) => (e <= state.upTo ? 95 : 0)
+        });
+
+        await watchEpisode(env, 6);
+        state.upTo = 6;
+
+        const root = env.card(SERIES);
+        assert.strictEqual(root.find('.lw-next-btn span').text(), 'Серия 7 · найти раздачу');
+
+        const searched = env.calls.parser.length;
+        root.find('.lw-next-btn').trigger('hover:enter');
+        await waitFor(() => env.calls.parser.length > searched || env.text().indexOf('Ничего не нашлось') >= 0, 1500, 'поиск серии 7');
+        assert.strictEqual(env.calls.torrent.length, 1, 'старую раздачу запускать нельзя');
+    });
+
+    // ---------------------------------------------------------------- ошибки, исправленные в 1.11.0
+
+    await test('безопасность: разметка из названия раздачи и трекера не доходит до меню Лампы', async () => {
+        const env = makeEnv({ parser: (o, ok) => ok({ Results: [
+            R('Fight Club (1999) BDRip 1080p Дубляж', 12, 150),
+            R('Fight Club (1999) BDRip 1080p <img src=x onerror="alert(1)">', 12, 90, '<b onclick="x()">t</b>')
+        ] }) });
+
+        env.card(MOVIE).find('.lw-watch-btn').trigger('hover:enter');
+        env.press('Найти и смотреть');
+        await waitFor(() => env.text().indexOf('Другие раздачи') >= 0);
+        env.press('Другие раздачи');
+
+        const items = env.calls.selects[env.calls.selects.length - 1].items;
+        const shown = items.map((x) => x.title + ' ' + x.subtitle).join(' ');
+
+        assert.ok(shown.indexOf('img src') >= 0, 'раздача должна быть в меню: ' + shown);
+        assert.ok(!/[<>"]/.test(shown), shown);
+        items.forEach((x) => assert.ok(!/[<>"]/.test(x.entry.item.Title + x.entry.item.Tracker)));
+    });
+
+    await test('поиск: после «Назад» во время поиска следующий поиск идёт заново и не зависает', async () => {
+        let n = 0;
+        const env = makeEnv({ parser: (o, ok) => { if (++n > 1) ok({ Results: FIGHT }); } });
+
+        env.card(MOVIE).find('.lw-watch-btn').trigger('hover:enter');
+        env.press('Найти и смотреть');
+        await waitFor(() => n === 1, 1500, 'первый поиск');
+        env.top().params.onBack();
+
+        env.card(MOVIE).find('.lw-watch-btn').trigger('hover:enter');
+        env.press('Найти и смотреть');
+        await waitFor(() => env.text().indexOf('Запустить') >= 0, 1500, 'результат второго поиска');
+        assert.strictEqual(n, 2);
+    });
+
+    await test('поиск: запрос заранее отменила сама Лампа: «Найти» спрашивает парсер заново', async () => {
+        let n = 0;
+        const env = makeEnv({ parser: (o, ok) => { if (++n > 1) ok({ Results: FIGHT }); }, config: { prefetchDelay: 5 } });
+        const root = env.card(MOVIE);
+
+        await waitFor(() => n === 1, 1500, 'поиск заранее');
+        env.win.Lampa.Parser.clear();
+
+        root.find('.lw-watch-btn').trigger('hover:enter');
+        env.press('Найти и смотреть');
+        await waitFor(() => env.text().indexOf('Запустить') >= 0, 1500, 'результат после отмены');
+        assert.strictEqual(n, 2);
+    });
+
+    await test('поиск: парсер молчит дольше предела: показываем ошибку, а не крутимся вечно', async () => {
+        const env = makeEnv({ parser: () => {}, config: { parserGuardMs: 120 }, store: { lw_autofix: false } });
+
+        env.card(MOVIE).find('.lw-watch-btn').trigger('hover:enter');
+        env.press('Найти и смотреть');
+        await waitFor(() => env.text().indexOf('Ищу раздачи') < 0 || env.text().indexOf('Парсер не ответил') >= 0, 4000, 'выход из поиска');
+    });
+
+    const WITH_IMDB = Object.assign({}, MOVIE, { imdb_id: 'tt0137523' });
+
+    await test('pirate bay: молчит, а парсер уже нашёл: раздачи показываем, не дожидаясь', async () => {
+        const env = makeEnv({ tpb: () => {}, config: { tpbGraceMs: 60 } });
+
+        env.card(WITH_IMDB).find('.lw-watch-btn').trigger('hover:enter');
+        env.press('Найти и смотреть');
+        await waitFor(() => env.text().indexOf('Запустить') >= 0, 1500, 'результат без Pirate Bay');
+    });
+
+    await test('pirate bay: у парсера ничего подходящего: ждём Pirate Bay до конца', async () => {
+        const env = makeEnv({
+            parser: (o, ok) => ok({ Results: [R('Gone Girl (2014) 2160p HDR', 40, 100)] }),
+            tpb: (url, ok) => setTimeout(() => ok({ streams: [{ infoHash: 'a'.repeat(40), title: 'Fight.Club.1999.1080p.BluRay\n👤 50 💾 8 GB' }] }), 400),
+            config: { tpbGraceMs: 60 }
+        });
+
+        env.card(WITH_IMDB).find('.lw-watch-btn').trigger('hover:enter');
+        env.press('Найти и смотреть');
+        await waitFor(() => env.text().indexOf('Fight.Club.1999.1080p.BluRay') >= 0, 2500, 'раздача с Pirate Bay');
+    });
+
+    const measured = async (seeders) => {
+        const env = makeEnv({
+            parser: (o, ok) => ok({ Results: [R('Fight Club (1999) BDRip 1080p Дубляж', 12, 150)] }),
+            stat: () => ({ download_speed: 0.5e6, active_peers: 20, connected_seeders: seeders, preloaded_bytes: 1, preload_size: 1e12 })
+        });
+
+        env.card(MOVIE).find('.lw-watch-btn').trigger('hover:enter');
+        env.row('Качество').trigger('hover:enter');
+        env.press('Найти и смотреть');
+        await waitFor(() => env.text().indexOf('Запустить') >= 0);
+        env.press('Запустить');
+        await waitFor(() => env.store.lw_line_peak !== undefined, 3000, 'замер');
+
+        return env.store;
+    };
+
+    await test('прикидка: медленная раздача с парой раздающих не считается медленным интернетом', async () => {
+        assert.strictEqual((await measured(3)).lw_line_cap, undefined);
+    });
+
+    await test('прикидка: медленно при многих подключённых раздающих: запоминаем предел интернета', async () => {
+        assert.strictEqual(parseFloat((await measured(25)).lw_line_cap), 4);
     });
 
     await test('сериал: в раздаче нет нужной серии: сказано об этом, раздача забыта', async () => {

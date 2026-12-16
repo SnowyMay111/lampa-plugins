@@ -1,0 +1,14 @@
+#!/bin/sh
+# Всё, что уходит в main, приезжает на телевизор: без зелёных тестов не отправляем.
+# Включить на новой машине: npm install && ln -s ../../test/pre-push .git/hooks/pre-push
+cd "$(git rev-parse --show-toplevel)" || exit 1
+
+if ! npm test; then
+    echo "Тесты не прошли, отправка отменена."
+    exit 1
+fi
+
+if ! git diff --quiet -- plugins/; then
+    echo "plugins/lampa_watch.js не совпадает со сборкой из src/: закоммить свежую сборку. Отправка отменена."
+    exit 1
+fi
